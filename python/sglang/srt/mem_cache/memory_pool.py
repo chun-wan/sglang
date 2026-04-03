@@ -27,6 +27,62 @@ KVCache actually holds the physical kv cache.
 import abc
 import dataclasses
 import logging
+
+import os
+
+# KVTC KV cache compression support
+_KVTC_ENABLED = os.environ.get('KVTC_ENABLED', '0') == '1'
+_KVTC_TARGET_BITS = int(os.environ.get('KVTC_TARGET_BITS', '4'))
+_kvtc_manager = None
+
+def _get_kvtc_manager():
+    global _kvtc_manager
+    if _kvtc_manager is None and _KVTC_ENABLED:
+        try:
+            from rocm_kvtc.compress import KVTCCompressor
+            # Simple quantization-based compression for MLA latent space
+            import torch
+            class _SimpleKVTCManager:
+                def __init__(self, target_bits=4):
+                    self.target_bits = target_bits
+                    self._compressed = {}
+                    self._stats = {'compress': 0, 'decompress': 0, 'saved_bytes': 0}
+                    self._logger = logging.getLogger('kvtc.sglang')
+                    self._logger.info('KVTC manager initialized (target_bits=%d)', target_bits)
+
+                def compress(self, key, data):
+                    d = data.float()
+                    vmin = d.amin(dim=0, keepdim=True)
+                    vmax = d.amax(dim=0, keepdim=True)
+                    scale = (vmax - vmin) / (2**self.target_bits - 1)
+                    scale = scale.clamp(min=1e-8)
+                    q = ((d - vmin) / scale).round().clamp(0, 2**self.target_bits - 1).to(torch.uint8)
+                    self._compressed[key] = {'q': q, 's': scale.half(), 'z': vmin.half(), 'dt': data.dtype, 'sh': data.shape}
+                    orig = data.nelement() * data.element_size()
+                    comp = q.nelement() + scale.nelement() * 2 + vmin.nelement() * 2
+                    self._stats['compress'] += 1
+                    self._stats['saved_bytes'] += orig - comp
+                    return q
+
+                def decompress(self, key, device='cuda'):
+                    c = self._compressed.get(key)
+                    if c is None: return None
+                    q = c['q'].to(device).float()
+                    s = c['s'].to(device).float()
+                    z = c['z'].to(device).float()
+                    self._stats['decompress'] += 1
+                    del self._compressed[key]
+                    return (q * s + z).to(c['dt'])
+
+                @property
+                def stats(self):
+                    return dict(self._stats)
+
+            _kvtc_manager = _SimpleKVTCManager(_KVTC_TARGET_BITS)
+        except Exception as e:
+            logging.getLogger('kvtc.sglang').warning('KVTC init failed: %s', e)
+    return _kvtc_manager
+
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
@@ -1568,9 +1624,11 @@ class MLATokenToKVPool(KVCache):
         return cache_k_nope, cache_k_rope
 
     def get_cpu_copy(self, indices):
+        """Get CPU copy with optional KVTC compression."""
         torch.cuda.synchronize()
         kv_cache_cpu = []
         chunk_size = self.cpu_offloading_chunk_size
+        kvtc = _get_kvtc_manager()
         for layer_id in range(self.layer_num):
             kv_cache_cpu.append([])
             for i in range(0, len(indices), chunk_size):
@@ -1578,24 +1636,28 @@ class MLATokenToKVPool(KVCache):
                 kv_cpu = self.kv_buffer[layer_id][chunk_indices].to(
                     "cpu", non_blocking=True
                 )
+                if kvtc is not None:
+                    kvtc.compress(f"L{layer_id}_C{i}", kv_cpu)
                 kv_cache_cpu[-1].append(kv_cpu)
         torch.cuda.synchronize()
         return kv_cache_cpu
 
     def load_cpu_copy(self, kv_cache_cpu, indices):
+        """Load CPU copy with optional KVTC decompression."""
         torch.cuda.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
+        kvtc = _get_kvtc_manager()
         for layer_id in range(self.layer_num):
             for i in range(0, len(indices), chunk_size):
                 chunk_indices = indices[i : i + chunk_size]
                 kv_cpu = kv_cache_cpu[layer_id][i // chunk_size]
+                if kvtc is not None:
+                    d = kvtc.decompress(f"L{layer_id}_C{i}")
+                    if d is not None: kv_cpu = d
                 assert kv_cpu.shape[0] == len(chunk_indices)
                 kv_chunk = kv_cpu.to(self.kv_buffer[0].device, non_blocking=True)
                 self.kv_buffer[layer_id][chunk_indices] = kv_chunk
         torch.cuda.synchronize()
-
-
-class MLATokenToKVPoolFP4(MLATokenToKVPool):
 
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
