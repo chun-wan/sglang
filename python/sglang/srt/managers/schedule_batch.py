@@ -198,6 +198,7 @@ class FINISH_ABORT(BaseFinishReason):
 
 class Modality(Enum):
     IMAGE = auto()
+    MULTI_IMAGES = auto()
     VIDEO = auto()
     AUDIO = auto()
 

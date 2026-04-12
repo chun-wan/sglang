@@ -23,6 +23,7 @@ from sglang.srt.layers.quantization.quark.schemes import (
     QuarkW8A8Fp8,
     QuarkW8A8FP8MoE,
 )
+from sglang.srt.layers.quantization.quark.schemes.quark_w4a16 import QuarkW4A16
 from sglang.srt.layers.quantization.quark.utils import deep_compare, should_ignore_layer
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -275,6 +276,20 @@ class QuarkConfig(QuantizationConfig):
 
         return True
 
+
+    def _is_w4a16(
+        self,
+        weight_quant,
+        input_quant,
+    ) -> bool:
+        if weight_quant is None:
+            return False
+        is_int4 = weight_quant.get("dtype") in ("uint4", "int4")
+        is_per_group = weight_quant.get("qscheme") == "per_group"
+        is_static = not weight_quant.get("is_dynamic")
+        no_input_quant = input_quant is None
+        return is_int4 and is_per_group and is_static and no_input_quant
+
     def _find_matched_config(
         self, layer_name: str, module: torch.nn.Module
     ) -> dict[str, Any]:
@@ -338,6 +353,9 @@ class QuarkConfig(QuantizationConfig):
             )
             if is_fp8_w8a8_supported:
                 return QuarkW8A8Fp8(weight_config, input_config)
+
+        if self._is_w4a16(weight_config, input_config):
+            return QuarkW4A16(weight_config, input_config)
 
         raise NotImplementedError(
             "No quark compatible scheme was found. "

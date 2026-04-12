@@ -36,13 +36,19 @@ try:
         get_mla_metadata_v1,
         get_ps_metadata_info_v1,
         get_ps_metadata_v1,
-        mha_batch_prefill_func,
         mla_prefill_ps_asm_fwd,
         mla_reduce_v1,
-        paged_attention_ragged,
     )
+
+    def mha_batch_prefill_func(*args, **kwargs):
+        from aiter import mha_batch_prefill_func as _mha_bp
+        return _mha_bp(*args, **kwargs)
     from aiter.mla import mla_decode_fwd, mla_prefill_fwd
     from aiter.ops.triton.attention.unified_attention import unified_attention
+
+    def paged_attention_ragged(*args, **kwargs):
+        from aiter import paged_attention_ragged as _pa_ragged
+        return _pa_ragged(*args, **kwargs)
 except ImportError:
     print(
         "aiter is AMD specific kernel library. Please make sure aiter is installed on your AMD device."
@@ -2342,6 +2348,43 @@ class AiterAttnBackend(AttentionBackend):
             k_cache, v_cache = forward_batch.token_to_kv_pool.get_kv_buffer(
                 layer.layer_id
             )
+
+            if self.use_triton_unified_attention:
+                if layer.qk_head_dim != layer.v_head_dim:
+                    o = q.new_empty(
+                        (q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+                    )
+                else:
+                    o = torch.empty_like(q)
+
+                bs = forward_batch.batch_size
+                qo_indptr = self.qo_indptr[: bs + 1]
+                qo_indptr[0] = 0
+                qo_indptr[1 : bs + 1] = torch.cumsum(
+                    forward_batch.extend_seq_lens, dim=0
+                )
+                max_extend_len = self.forward_metadata.max_q_len
+
+                self.extend_attention_fwd(
+                    q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                    k.contiguous(),
+                    v.contiguous(),
+                    o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                    forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id),
+                    forward_batch.token_to_kv_pool.get_value_buffer(layer.layer_id),
+                    qo_indptr,
+                    self.forward_metadata.kv_indptr,
+                    self.forward_metadata.kv_indices,
+                    None,  # custom_mask
+                    True,  # causal
+                    None,  # mask_indptr
+                    max_extend_len,
+                    1.0,  # k_scale
+                    1.0,  # v_scale
+                    layer.scaling,
+                    logit_cap=layer.logit_cap,
+                )
+                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
             bs0 = forward_batch.batch_size + 1
 
